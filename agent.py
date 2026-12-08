@@ -116,7 +116,7 @@ class Settings:
     auto_merge_to_main: bool = False
     log_level: str = "INFO"
     admin_username: str = "admin"
-    admin_password: str = "ignis-admin"
+    admin_password: str = "Ignis@04"
     admin_session_secret: str = ""
     using_default_admin_password: bool = False
 
@@ -160,7 +160,7 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
 
     raw_admin_password = os.getenv("ADMIN_PASSWORD", "").strip()
     using_default_pw = not raw_admin_password
-    resolved_admin_password = raw_admin_password or "ignis-admin"
+    resolved_admin_password = raw_admin_password or "Ignis@04"
     webhook_secret = os.getenv("AGENT_WEBHOOK_SECRET", "").strip()
     session_secret = (
         os.getenv("ADMIN_SESSION_SECRET", "").strip()

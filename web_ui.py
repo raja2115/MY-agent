@@ -121,17 +121,6 @@ def generate_site_id(live_url: str, existing_ids: set[str]) -> str:
 
 def render_login_page(settings: Settings, error_message: str = "") -> str:
     """Render the Ignis Admin Login HTML page."""
-    dev_notice = ""
-    if settings.using_default_admin_password:
-        dev_notice = (
-            '<div class="notice">'
-            "<strong>Default Dev Credentials Active:</strong> "
-            f"Username <code>{html.escape(settings.admin_username)}</code> / "
-            "Password <code>ignis-admin</code>. "
-            "Set <code>ADMIN_PASSWORD</code> in <code>.env</code> for production."
-            "</div>"
-        )
-
     error_block = (
         f'<div class="error-banner">{html.escape(error_message)}</div>'
         if error_message
@@ -286,7 +275,6 @@ def render_login_page(settings: Settings, error_message: str = "") -> str:
       <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter admin password" required />
       <button type="submit">Sign In to Ignis</button>
     </form>
-    {dev_notice}
   </main>
   <script>
     const form = document.getElementById("login-form");
