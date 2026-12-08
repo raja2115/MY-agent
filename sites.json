@@ -1,0 +1,23 @@
+[
+  {
+    "site_id": "kalaivanin_netlify_app",
+    "site_name": "Kalaivani Store",
+    "repo_path": "D:\\DSA MINI PROJECT\\E_COMMURSE-MY-SHOP",
+    "main_branch": "main",
+    "live_url": "https://kalaivanin.netlify.app/",
+    "log_file_path": null,
+    "verify_command": "",
+    "restart_command": null,
+    "allowed_extensions": [
+      ".py",
+      ".html",
+      ".js",
+      ".css",
+      ".jsx",
+      ".ts",
+      ".tsx"
+    ],
+    "auto_merge": false,
+    "connected_at": ""
+  }
+]
