@@ -895,6 +895,129 @@ def test_empty_verify_command_and_secret_redaction(tmp_path: Path) -> None:
     assert "syntax smoke checks passed" in res.verify_output
 
 
+def test_symbol_localization_and_target_file_guard(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    (tmp_path / "cart.js").write_text("function calculateTotal(a, b) { return a + b; }\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Add cart.js"], cwd=tmp_path, check=True, capture_output=True)
+
+    # Symbol hint locates cart.js even with empty stack_trace
+    ctx = extract_context(
+        tmp_path,
+        stack_trace="",
+        allowed_extensions=[".py", ".js"],
+        error_message="ReferenceError: calculateTotal is not defined",
+    )
+    assert "cart.js" in ctx["files"]
+    assert "app.py" not in ctx["files"]
+
+    # Agent rejects AI patch targeting unrelated file (app.py instead of cart.js)
+    site = SiteConfig(
+        site_id="store_js",
+        site_name="JS Store",
+        repo_path=str(tmp_path),
+        main_branch="main",
+        live_url="https://example.com",
+        verify_command="",
+        allowed_extensions=[".py", ".js"],
+    )
+    mock_llm = MagicMock()
+    mock_llm.generate_patch.return_value = (
+        {
+            "root_cause": "Wrong file",
+            "fix_summary": "Touch unrelated app.py",
+            "edits": [{"file_path": "app.py", "new_content": "x = 1\n"}],
+        },
+        "anthropic/claude-sonnet-4",
+    )
+    agent = BugFixAgent(settings=_make_settings(), openrouter_client=mock_llm)
+    res = agent.process_bug(
+        site,
+        BugReport(
+            site_id="store_js",
+            error_type="frontend_js",
+            error_message="ReferenceError: calculateTotal is not defined",
+        ),
+    )
+    assert res.status == "NEEDS_MANUAL_REVIEW"
+    assert res.fix_attempted is True
+    assert res.patch_applied is False
+    assert res.target_files == ["cart.js"]
+    assert any(s["step"] == "git_rollback" for s in res.execution_trace)
+    assert "only identified target files" in res.verify_output
+
+
+def test_guardrails_sensitive_files_and_safe_branch_push(tmp_path: Path) -> None:
+    from agent import _is_env_file
+
+    assert _is_env_file(Path(".env")) is True
+    assert _is_env_file(Path("credentials.json")) is True
+    assert _is_env_file(Path("server.key")) is True
+    assert _is_env_file(Path(".env.example")) is False
+
+    seed_repo = tmp_path / "seed"
+    seed_repo.mkdir()
+    _init_git_repo(seed_repo)
+    bare_remote = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "clone", "--bare", str(seed_repo), str(bare_remote)],
+        check=True,
+        capture_output=True,
+    )
+
+    site = SiteConfig(
+        site_id="safe_branch_site",
+        site_name="Safe Branch Site",
+        repo_path="",
+        github_repo=str(bare_remote),
+        main_branch="main",
+        live_url="https://example.com",
+        verify_command="python test_app.py",
+        allowed_extensions=[".py"],
+        auto_merge=False,
+        auto_push=True,
+    )
+    mock_llm = MagicMock()
+    mock_llm.generate_patch.return_value = (
+        {
+            "root_cause": "Division by zero",
+            "fix_summary": "Guard zero",
+            "edits": [
+                {
+                    "file_path": "app.py",
+                    "new_content": "def divide(a, b):\n    return 0 if b == 0 else a / b\n",
+                }
+            ],
+        },
+        "anthropic/claude-sonnet-4",
+    )
+    agent = BugFixAgent(settings=_make_settings(), openrouter_client=mock_llm)
+    res = agent.process_bug(
+        site,
+        BugReport(
+            site_id="safe_branch_site",
+            error_type="backend_exception",
+            error_message="ZeroDivisionError",
+            stack_trace='File "app.py", line 2, in divide',
+        ),
+    )
+    assert res.status == "FIXED_AND_VERIFIED"
+    assert res.merged_to_main is False
+    assert res.pushed_to_github is True
+    assert res.branch_name.startswith("auto-fix/safe_branch_site-")
+
+    # Main branch on origin must remain untouched; fix is on safety branch
+    branches = subprocess.run(
+        ["git", "--git-dir", str(bare_remote), "branch"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert res.branch_name in branches
+
+
+
+
 
 
 

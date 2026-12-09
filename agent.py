@@ -143,6 +143,7 @@ class FixResult:
     merged_to_main: bool = False
     pushed_to_github: bool = False
     push_output: str = ""
+    pr_url_hint: str = ""
     restart_output: str = ""
     root_cause: str = ""
     fix_summary: str = ""
@@ -151,6 +152,10 @@ class FixResult:
     verify_command: str = ""
     verify_output: str = ""
     attempts_used: int = 0
+    fix_attempted: bool = False
+    patch_applied: bool = False
+    target_files: list[str] = field(default_factory=list)
+    execution_trace: list[dict[str, Any]] = field(default_factory=list)
     model_used: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -250,18 +255,27 @@ def extract_top_stack_frame(stack_trace: str) -> str:
     return lines[0]
 
 
-def compute_error_hash(site_id: str, error_message: str, stack_trace: str) -> str:
-    """Compute a deterministic deduplication hash from site_id, message, and top frame."""
+def compute_error_hash(
+    site_id: str, error_message: str, stack_trace: str, error_type: str = ""
+) -> str:
+    """Compute a deterministic deduplication hash from site_id, type, message, and top frame."""
     top_frame = extract_top_stack_frame(stack_trace)
     normalized_msg = re.sub(r"\s+", " ", error_message.strip())
-    payload = f"{site_id.strip()}::{normalized_msg}::{top_frame}"
+    normalized_type = error_type.strip().lower()
+    payload = f"{site_id.strip()}::{normalized_type}::{normalized_msg}::{top_frame}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _is_env_file(path: Path) -> bool:
-    """Return True if path refers to a .env secret file (excluding .env.example)."""
+    """Return True if path refers to a .env or sensitive credential/key file."""
     name = path.name.lower()
-    return name == ".env" or (name.startswith(".env.") and name != ".env.example")
+    if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    if name in {"credentials.json", ".npmrc", ".pypirc", "id_rsa", "id_ed25519"}:
+        return True
+    if name.startswith("secrets.") or name.endswith((".pem", ".key", ".p12", ".pfx")):
+        return True
+    return False
 
 
 def _is_excluded_path(rel_path: Path) -> bool:
@@ -399,10 +413,31 @@ def _resolve_candidate_in_repo(
     return None
 
 
+def _extract_symbol_hints(error_message: str) -> list[str]:
+    """Extract likely function, variable, or key names from an error message."""
+    if not error_message:
+        return []
+    candidates = re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\b", error_message)
+    stop_words = {
+        "Error", "TypeError", "ReferenceError", "SyntaxError", "ValueError",
+        "KeyError", "AttributeError", "ZeroDivisionError", "RuntimeError",
+        "defined", "undefined", "null", "None", "cannot", "read", "property",
+        "properties", "reading", "object", "function", "missing", "failed",
+        "HTTP", "http", "https", "Uncaught", "Unhandled", "Promise",
+    }
+    hints: list[str] = []
+    for tok in candidates:
+        if tok not in stop_words and tok not in hints:
+            hints.append(tok)
+    return hints[:5]
+
+
 def extract_context(
     repo_path: Path,
     stack_trace: str,
     allowed_extensions: list[str],
+    error_message: str = "",
+    url: str = "",
 ) -> dict[str, Any]:
     """Build project tree and read relevant source files safely."""
     tree_lines, repo_files = _build_file_tree(repo_path)
@@ -417,7 +452,33 @@ def extract_context(
             seen_paths.add(resolved_rel)
             selected_files.append((resolved_rel, line_no))
 
-    # Add common entrypoints if stack trace yielded few/no local files
+    # Match URL path if stack trace had no direct file hit
+    if not selected_files and url:
+        url_path = re.sub(r"^https?://[^/]+", "", url).split("?")[0].strip("/")
+        if url_path:
+            resolved_url = _resolve_candidate_in_repo(url_path, repo_path, repo_files)
+            if resolved_url is not None and resolved_url not in seen_paths:
+                seen_paths.add(resolved_url)
+                selected_files.append((resolved_url, None))
+
+    # Search repo files for symbol hints from error_message
+    ext_set = {e.lower() for e in allowed_extensions}
+    if not selected_files and error_message:
+        hints = _extract_symbol_hints(error_message)
+        for repo_file in repo_files:
+            if repo_file.suffix.lower() not in ext_set:
+                continue
+            try:
+                text = (repo_path / repo_file).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(hint in text for hint in hints):
+                seen_paths.add(repo_file)
+                selected_files.append((repo_file, None))
+                if len(selected_files) >= 5:
+                    break
+
+    # Add common entrypoints if stack trace & symbol search yielded no local files
     if not selected_files:
         repo_set = {p.as_posix(): p for p in repo_files}
         for entry in COMMON_ENTRYPOINTS:
@@ -626,6 +687,13 @@ class BugFixAgent:
             url=bug.url,
             verify_command=site.verify_command,
         )
+        result.execution_trace.append(
+            {
+                "step": "error_received",
+                "status": "ok",
+                "detail": f"{bug.error_type}: {self._redact_secrets(bug.error_message[:200])}",
+            }
+        )
 
         local_repo_exists = bool(site.repo_path.strip()) and Path(site.repo_path).is_dir()
         if not local_repo_exists and site.github_repo.strip():
@@ -741,6 +809,13 @@ class BugFixAgent:
             return result
 
         result.branch_name = safety_branch
+        result.execution_trace.append(
+            {
+                "step": "git_safety_branch",
+                "status": "ok",
+                "detail": f"Created branch {safety_branch} from {site.main_branch}",
+            }
+        )
 
         try:
             return self._execute_repair_loop(
@@ -761,7 +836,38 @@ class BugFixAgent:
         result: FixResult,
         is_temp_clone: bool = False,
     ) -> FixResult:
-        context = extract_context(repo_path, bug.stack_trace, site.allowed_extensions)
+        context = extract_context(
+            repo_path,
+            bug.stack_trace,
+            site.allowed_extensions,
+            error_message=bug.error_message,
+            url=bug.url,
+        )
+        if not context["files"]:
+            self._rollback_to_main(repo_path, site.main_branch, safety_branch)
+            result.notes = (
+                "Could not reliably locate any matching target source file in the repository "
+                "from the error message, stack trace, or URL."
+            )
+            result.execution_trace.append(
+                {
+                    "step": "context_extraction",
+                    "status": "failed",
+                    "detail": result.notes,
+                }
+            )
+            result.status = "NEEDS_MANUAL_REVIEW"
+            return result
+
+        allowed_targets = set(context["files"].keys())
+        result.target_files = sorted(allowed_targets)
+        result.execution_trace.append(
+            {
+                "step": "context_extraction",
+                "status": "ok",
+                "detail": f"Located target files: {', '.join(result.target_files)}",
+            }
+        )
         messages = self._build_initial_messages(site, bug, context)
 
         last_verify_output = ""
@@ -772,10 +878,18 @@ class BugFixAgent:
                 _run_git(repo_path, ["reset", "--hard", "HEAD"])
                 _run_git(repo_path, ["clean", "-fd"])
 
+            result.fix_attempted = True
             try:
                 patch_data, model_used = self.llm.generate_patch(messages)
             except OpenRouterError as exc:
-                result.notes = str(exc)
+                result.notes = self._redact_secrets(str(exc))
+                result.execution_trace.append(
+                    {
+                        "step": f"openrouter_patch_attempt_{attempt}",
+                        "status": "failed",
+                        "detail": result.notes,
+                    }
+                )
                 break
 
             usage = getattr(self.llm, "last_usage", None) or {}
@@ -791,10 +905,18 @@ class BugFixAgent:
                 repo_path=repo_path,
                 edits=edits,
                 allowed_extensions=site.allowed_extensions,
+                allowed_target_files=allowed_targets,
             )
             if validation_err is not None:
                 last_verify_output = f"Patch validation failed: {validation_err}"
                 result.verify_output = last_verify_output
+                result.execution_trace.append(
+                    {
+                        "step": f"openrouter_patch_attempt_{attempt}",
+                        "status": "failed",
+                        "detail": f"Validation failed ({model_used}): {validation_err}",
+                    }
+                )
                 logger.warning(
                     "Attempt %d/%d patch validation failed for %s: %s",
                     attempt,
@@ -817,6 +939,14 @@ class BugFixAgent:
                 )
                 continue
 
+            result.patch_applied = True
+            result.execution_trace.append(
+                {
+                    "step": f"openrouter_patch_attempt_{attempt}",
+                    "status": "ok",
+                    "detail": f"Applied {len(edits)} edit(s) via {model_used}",
+                }
+            )
             modified_paths = [
                 self._normalize_edit_path(repo_path, e["file_path"])[0] for e in edits
             ]
@@ -827,6 +957,13 @@ class BugFixAgent:
             )
             last_verify_output = verify_output
             result.verify_output = verify_output
+            result.execution_trace.append(
+                {
+                    "step": f"verify_command_attempt_{attempt}",
+                    "status": "ok" if ok else "failed",
+                    "detail": f"Command '{site.verify_command or 'syntax-smoke-check'}' {'passed' if ok else 'failed'}",
+                }
+            )
 
             if ok:
                 return self._finalize_verified_fix(
@@ -859,13 +996,22 @@ class BugFixAgent:
             )
 
         # All attempts exhausted -> rollback completely so main stays clean
-        result.verify_output = last_verify_output or result.verify_output
+        result.patch_applied = False
+        result.verify_output = self._redact_secrets(last_verify_output or result.verify_output)
         self._rollback_to_main(repo_path, site.main_branch, safety_branch)
         if not result.notes:
             result.notes = (
                 f"Verification failed after {result.attempts_used} attempt(s); "
                 f"reverted cleanly to '{site.main_branch}'."
             )
+        result.notes = self._redact_secrets(result.notes)
+        result.execution_trace.append(
+            {
+                "step": "git_rollback",
+                "status": "ok",
+                "detail": f"Rolled back to {site.main_branch}",
+            }
+        )
         result.status = "NEEDS_MANUAL_REVIEW"
         return result
 
@@ -932,6 +1078,7 @@ class BugFixAgent:
         repo_path: Path,
         edits: list[dict[str, Any]],
         allowed_extensions: list[str],
+        allowed_target_files: set[str] | None = None,
     ) -> str | None:
         """Validate path safety, extension allowlist, and apply file writes."""
         if not edits:
@@ -958,6 +1105,12 @@ class BugFixAgent:
                 return (
                     f"Extension '{rel_path.suffix}' for '{rel_path.as_posix()}' "
                     f"is not in allowed_extensions {sorted(allowed_exts)}"
+                )
+
+            if allowed_target_files is not None and rel_path.as_posix() not in allowed_target_files:
+                return (
+                    f"Refused edit to unlocated file '{rel_path.as_posix()}'; "
+                    f"only identified target files {sorted(allowed_target_files)} may be patched."
                 )
 
             old_content = (
@@ -1109,6 +1262,17 @@ class BugFixAgent:
             push_out = self._redact_secrets(_format_cmd_output(push_proc))
             result.push_output = push_out
             result.pushed_to_github = push_proc.returncode == 0
+            if (
+                result.pushed_to_github
+                and not result.merged_to_main
+                and site.github_repo.strip()
+                and "/" in site.github_repo
+                and not site.github_repo.startswith(("http://", "https://", "file://"))
+            ):
+                result.pr_url_hint = (
+                    f"https://github.com/{site.github_repo.strip()}/compare/"
+                    f"{site.main_branch}...{safety_branch}?expand=1"
+                )
             if not result.pushed_to_github:
                 result.notes = (
                     (result.notes + "\n" if result.notes else "")
@@ -1130,6 +1294,17 @@ class BugFixAgent:
                 )
 
         result.status = "FIXED_AND_VERIFIED"
+        result.execution_trace.append(
+            {
+                "step": "git_commit_and_push",
+                "status": "ok",
+                "detail": (
+                    f"Committed {result.commit_sha} on {safety_branch}"
+                    + (" (merged to main)" if result.merged_to_main else "")
+                    + (" (pushed to origin)" if result.pushed_to_github else "")
+                ),
+            }
+        )
         return result
 
     @staticmethod

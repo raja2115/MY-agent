@@ -363,6 +363,7 @@ class RepairCoordinator:
         self._load_telemetry()
         self.active_tasks: set[asyncio.Task[Any]] = set()
         self.recent_results: list[dict[str, Any]] = []
+        self.dedup_events: list[dict[str, Any]] = []
 
     def _load_telemetry(self) -> None:
         if not self.telemetry_path or not self.telemetry_path.is_file():
@@ -426,7 +427,9 @@ class RepairCoordinator:
             return {"status": "disconnected", "site_id": bug.site_id}
 
         self.get_telemetry(bug.site_id).total_errors += 1
-        error_hash = compute_error_hash(bug.site_id, bug.error_message, bug.stack_trace)
+        error_hash = compute_error_hash(
+            bug.site_id, bug.error_message, bug.stack_trace, bug.error_type
+        )
         accepted = await self.dedup.should_process(error_hash)
         if not accepted:
             logger.info(
@@ -435,6 +438,17 @@ class RepairCoordinator:
                 bug.site_id,
                 error_hash[:12],
             )
+            self.dedup_events.append(
+                {
+                    "site_id": bug.site_id,
+                    "source": source,
+                    "error_hash": error_hash[:12],
+                    "error_message": bug.error_message[:160],
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            if len(self.dedup_events) > 50:
+                self.dedup_events = self.dedup_events[-50:]
             return {
                 "status": "deduplicated",
                 "site_id": bug.site_id,
@@ -492,6 +506,10 @@ class RepairCoordinator:
                     "branch_name": result.branch_name or branch_info["branch"],
                     "commit_sha": result.commit_sha or branch_info["commit"],
                     "attempts_used": result.attempts_used,
+                    "fix_attempted": result.fix_attempted,
+                    "patch_applied": result.patch_applied,
+                    "target_files": result.target_files,
+                    "execution_trace": result.execution_trace,
                     "model_used": result.model_used,
                     "prompt_tokens": result.prompt_tokens,
                     "completion_tokens": result.completion_tokens,
@@ -506,6 +524,7 @@ class RepairCoordinator:
                     "verify_output": result.verify_output[:8000],
                     "pushed_to_github": result.pushed_to_github,
                     "push_output": result.push_output[:2000],
+                    "pr_url_hint": result.pr_url_hint,
                     "restart_output": result.restart_output[:2000],
                     "notes": result.notes,
                     "timestamp": result.timestamp,

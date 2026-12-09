@@ -18,6 +18,33 @@
       ".tsx"
     ],
     "auto_merge": false,
-    "connected_at": ""
+    "github_repo": "",
+    "auto_push": false,
+    "connected_at": "",
+    "enabled": true
+  },
+  {
+    "site_id": "pet_farm_onrender_com",
+    "site_name": "RMS Pet & Farm Animal Centre \u2014 Love \u2022 Care \u2022 Grow",
+    "repo_path": "https://github.com/raja2115/Pet_farm.git",
+    "main_branch": "main",
+    "live_url": "https://pet-farm.onrender.com",
+    "log_file_path": null,
+    "verify_command": "",
+    "restart_command": null,
+    "allowed_extensions": [
+      ".py",
+      ".html",
+      ".js",
+      ".css",
+      ".jsx",
+      ".ts",
+      ".tsx"
+    ],
+    "auto_merge": false,
+    "github_repo": "",
+    "auto_push": false,
+    "connected_at": "2026-12-09T10:45:00.682447+00:00",
+    "enabled": true
   }
 ]

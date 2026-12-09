@@ -1091,12 +1091,15 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
       }} else {{
         tbody.innerHTML = data.recent_results.slice().reverse().map((job) => {{
           const stClass = job.status === "FIXED_AND_VERIFIED" ? "badge-ok" : "badge-err";
+          const patchBadge = job.patch_applied
+            ? ' <span class="badge badge-ok">PATCH APPLIED</span>'
+            : (job.fix_attempted ? ' <span class="badge badge-idle">ATTEMPTED</span>' : ' <span class="badge badge-idle">SKIPPED</span>');
           const pushBadge = job.pushed_to_github ? ' <span class="badge badge-ok">PUSHED</span>' : '';
           const detailText = job.fix_summary || job.notes || job.error_message || "";
           return (
             '<tr>' +
               '<td><strong>' + escapeHtml(job.site_name) + '</strong><br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.site_id) + ' · ' + escapeHtml(job.source) + '</span></td>' +
-              '<td><span class="badge ' + stClass + '">' + escapeHtml(job.status) + '</span>' + pushBadge + '<br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.attempts_used) + ' attempt(s)</span></td>' +
+              '<td><span class="badge ' + stClass + '">' + escapeHtml(job.status) + '</span>' + patchBadge + pushBadge + '<br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.attempts_used) + ' attempt(s)</span></td>' +
               '<td><code>' + escapeHtml(job.branch_name || "-") + '</code><br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.commit_sha || "") + '</span></td>' +
               '<td><strong>' + escapeHtml(job.total_tokens || 0) + ' tok</strong><br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.model_used || "no LLM call") + '</span></td>' +
               '<td style="max-width:300px;font-size:12px;color:#cbd5e1;">' + escapeHtml(detailText) + '<div style="margin-top:6px;"><button class="btn-sm" type="button" onclick="openJobReport(\\'' + escapeHtml(job.job_id) + '\\')">View Report</button></div></td>' +
@@ -1129,7 +1132,15 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
       const job = lastDashboardData.recent_results.find((j) => j.job_id === jobId);
       if (!job) return;
       document.getElementById("report-title").textContent = job.site_name + " — " + job.status;
+      const traceHtml = (job.execution_trace || []).length
+        ? '<h4>Backend Execution Trace</h4><ol style="margin:6px 0 12px 18px;padding:0;">' +
+          job.execution_trace.map((step) =>
+            '<li><code>' + escapeHtml(step.step) + '</code> [' + escapeHtml(step.status) + ']: ' + escapeHtml(step.detail) + '</li>'
+          ).join("") + '</ol>'
+        : '';
       document.getElementById("report-body").innerHTML =
+        '<div><strong>Fix Attempted:</strong> ' + (job.fix_attempted ? 'Yes' : 'No') + ' &nbsp;|&nbsp; <strong>Patch Applied:</strong> ' + (job.patch_applied ? 'Yes' : 'No') + '</div>' +
+        '<div><strong>Target Files:</strong> <code>' + escapeHtml((job.target_files || []).join(", ") || "None") + '</code></div>' +
         '<div><strong>Error:</strong> ' + escapeHtml(job.error_message || "N/A") + '</div>' +
         '<div><strong>Root Cause:</strong> ' + escapeHtml(job.root_cause || "N/A") + '</div>' +
         '<div><strong>Fix Summary:</strong> ' + escapeHtml(job.fix_summary || "N/A") + '</div>' +
@@ -1137,6 +1148,7 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
         '<div><strong>Tokens:</strong> ' + escapeHtml(job.total_tokens || 0) + ' (' + escapeHtml(job.prompt_tokens || 0) + ' prompt / ' + escapeHtml(job.completion_tokens || 0) + ' completion)</div>' +
         '<div><strong>Modified Files:</strong> <code>' + escapeHtml((job.modified_files || []).join(", ") || "None") + '</code></div>' +
         '<div><strong>Pushed to GitHub:</strong> ' + (job.pushed_to_github ? 'Yes' : 'No') + '</div>' +
+        traceHtml +
         (job.push_output ? ('<h4>GitHub Push Output</h4><pre class="snippet">' + escapeHtml(job.push_output) + '</pre>') : '') +
         (job.git_diff ? ('<h4>Unified Git Diff</h4><pre class="snippet">' + escapeHtml(job.git_diff) + '</pre>') : '') +
         (job.verify_output ? ('<h4>Verification Output (<code>' + escapeHtml(job.verify_command || "") + '</code>)</h4><pre class="snippet">' + escapeHtml(job.verify_output) + '</pre>') : '');
@@ -1389,6 +1401,7 @@ def create_ignis_router(
             "agent_uptime_seconds": agent_uptime,
             "active_jobs": len(coordinator.active_tasks),
             "dedup_cache_entries": await coordinator.dedup.size(),
+            "dedup_events": coordinator.dedup_events,
             "recent_results": coordinator.recent_results,
         }
 
