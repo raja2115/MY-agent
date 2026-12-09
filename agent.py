@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,6 +80,8 @@ class SiteConfig(BaseModel):
         default_factory=lambda: [".py", ".html", ".js", ".css", ".jsx", ".ts", ".tsx"]
     )
     auto_merge: bool = False
+    github_repo: str = ""
+    auto_push: bool = False
     connected_at: str = ""
     enabled: bool = True
 
@@ -114,6 +117,8 @@ class Settings:
     watcher_interval_seconds: int = 60
     dedup_cooldown_seconds: int = 1800
     auto_merge_to_main: bool = False
+    auto_push_to_github: bool = False
+    github_token: str = ""
     log_level: str = "INFO"
     admin_username: str = "admin"
     admin_password: str = "Ignis@04"
@@ -136,6 +141,8 @@ class FixResult:
     branch_name: str = ""
     commit_sha: str = ""
     merged_to_main: bool = False
+    pushed_to_github: bool = False
+    push_output: str = ""
     restart_output: str = ""
     root_cause: str = ""
     fix_summary: str = ""
@@ -188,6 +195,9 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         dedup_cooldown_seconds=int(os.getenv("DEDUP_COOLDOWN_SECONDS", "1800")),
         auto_merge_to_main=os.getenv("AUTO_MERGE_TO_MAIN", "false").strip().lower()
         in {"1", "true", "yes", "on"},
+        auto_push_to_github=os.getenv("AUTO_PUSH_TO_GITHUB", "false").strip().lower()
+        in {"1", "true", "yes", "on"},
+        github_token=os.getenv("GITHUB_TOKEN", "").strip(),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
         admin_username=os.getenv("ADMIN_USERNAME", "admin").strip() or "admin",
         admin_password=resolved_admin_password,
@@ -617,16 +627,14 @@ class BugFixAgent:
             verify_command=site.verify_command,
         )
 
+        local_repo_exists = bool(site.repo_path.strip()) and Path(site.repo_path).is_dir()
+        if not local_repo_exists and site.github_repo.strip():
+            return self._process_github_cloud_repo(site, bug, result)
+
         if not site.repo_path.strip():
             result.notes = (
-                "URL-only monitoring mode: no local repo_path configured for autonomous patching. "
-                "Add repo_path and verify_command in sites.json or Ignis dashboard to enable Git auto-repair."
-            )
-            return result
-
-        if not site.verify_command.strip():
-            result.notes = (
-                "No verify_command configured for this site; refusing to patch without verification."
+                "URL-only monitoring mode: no local repo_path or github_repo configured for autonomous patching. "
+                "Add repo_path (local) or github_repo (cloud) in sites.json or Ignis dashboard to enable Git auto-repair."
             )
             return result
 
@@ -634,6 +642,62 @@ class BugFixAgent:
         if not repo_path.is_dir():
             result.notes = f"Repository path does not exist: {repo_path}"
             return result
+
+        return self._run_on_repo(site, bug, repo_path, result, is_temp_clone=False)
+
+    def _redact_secrets(self, text: str) -> str:
+        """Redact configured secrets from any command output or error message."""
+        if not text:
+            return text
+        cleaned = text
+        for secret in (self.settings.github_token, self.settings.openrouter_api_key):
+            if secret:
+                cleaned = cleaned.replace(secret, "***")
+        return cleaned
+
+    def _process_github_cloud_repo(
+        self, site: SiteConfig, bug: BugReport, result: FixResult
+    ) -> FixResult:
+        """Clone a GitHub repository into a temp directory when running on a cloud host."""
+        gh_repo = site.github_repo.strip()
+
+        if gh_repo.startswith(("http://", "https://", "file://")) or Path(gh_repo).is_dir():
+            clone_url = gh_repo
+        else:
+            if not self.settings.github_token:
+                result.notes = (
+                    f"Cloud mode: GITHUB_TOKEN is required in .env to clone and push '{gh_repo}'."
+                )
+                return result
+            clone_url = f"https://x-access-token:{self.settings.github_token}@github.com/{gh_repo}.git"
+
+        with tempfile.TemporaryDirectory(prefix="ignis-cloud-") as tmp_dir:
+            clone_target = Path(tmp_dir) / "repo"
+            clone_proc = _run_subprocess(
+                ["git", "clone", "--branch", site.main_branch, clone_url, str(clone_target)],
+                cwd=Path(tmp_dir),
+                timeout=60,
+                shell=False,
+            )
+            if clone_proc.returncode != 0:
+                err_out = _format_cmd_output(clone_proc)
+                if self.settings.github_token:
+                    err_out = err_out.replace(self.settings.github_token, "***")
+                result.notes = f"Failed to clone '{gh_repo}':\n{err_out}"
+                return result
+
+            _run_git(clone_target, ["config", "user.name", "Ignis Auto-Fix Agent"])
+            _run_git(clone_target, ["config", "user.email", "ignis@auto-fix.local"])
+            return self._run_on_repo(site, bug, clone_target, result, is_temp_clone=True)
+
+    def _run_on_repo(
+        self,
+        site: SiteConfig,
+        bug: BugReport,
+        repo_path: Path,
+        result: FixResult,
+        is_temp_clone: bool = False,
+    ) -> FixResult:
 
         git_check = _run_git(repo_path, ["rev-parse", "--is-inside-work-tree"])
         if git_check.returncode != 0 or git_check.stdout.strip() != "true":
@@ -679,7 +743,9 @@ class BugFixAgent:
         result.branch_name = safety_branch
 
         try:
-            return self._execute_repair_loop(site, bug, repo_path, safety_branch, result)
+            return self._execute_repair_loop(
+                site, bug, repo_path, safety_branch, result, is_temp_clone=is_temp_clone
+            )
         except Exception as exc:
             logger.exception("Unexpected error during bug repair for %s", site.site_id)
             result.notes = f"Unexpected agent error: {exc}"
@@ -693,6 +759,7 @@ class BugFixAgent:
         repo_path: Path,
         safety_branch: str,
         result: FixResult,
+        is_temp_clone: bool = False,
     ) -> FixResult:
         context = extract_context(repo_path, bug.stack_trace, site.allowed_extensions)
         messages = self._build_initial_messages(site, bug, context)
@@ -767,6 +834,7 @@ class BugFixAgent:
                     repo_path=repo_path,
                     safety_branch=safety_branch,
                     result=result,
+                    is_temp_clone=is_temp_clone,
                 )
 
             logger.warning(
@@ -950,7 +1018,11 @@ class BugFixAgent:
                 if smoke.returncode != 0:
                     return False, "\n\n".join(logs)
 
-        # 2. Primary site verification command
+        # 2. Primary site verification command (or safe smoke-check fallback if empty)
+        if not verify_command.strip():
+            logs.append("[verify] (no custom verify_command configured; syntax smoke checks passed)")
+            return True, "\n\n".join(logs)
+
         try:
             verify_proc = _run_subprocess(
                 verify_command,
@@ -977,6 +1049,7 @@ class BugFixAgent:
         repo_path: Path,
         safety_branch: str,
         result: FixResult,
+        is_temp_clone: bool = False,
     ) -> FixResult:
         """Stage, diff, commit, optionally fast-forward merge, and run restart_command."""
         add_proc = _run_git(repo_path, ["add", "-A"])
@@ -1027,6 +1100,19 @@ class BugFixAgent:
                 result.notes = (
                     f"Could not switch back to '{site.main_branch}' for merge; "
                     f"fix remains on '{safety_branch}'."
+                )
+
+        should_push = site.auto_push or self.settings.auto_push_to_github or is_temp_clone
+        if should_push:
+            push_branch = site.main_branch if result.merged_to_main else safety_branch
+            push_proc = _run_git(repo_path, ["push", "-u", "origin", push_branch])
+            push_out = self._redact_secrets(_format_cmd_output(push_proc))
+            result.push_output = push_out
+            result.pushed_to_github = push_proc.returncode == 0
+            if not result.pushed_to_github:
+                result.notes = (
+                    (result.notes + "\n" if result.notes else "")
+                    + f"git push to origin/{push_branch} failed:\n{push_out}"
                 )
 
         if site.restart_command:

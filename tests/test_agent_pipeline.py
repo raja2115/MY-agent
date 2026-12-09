@@ -735,11 +735,18 @@ def test_ignis_admin_login_and_url_onboarding(
         # Edit site config via PATCH /api/sites/{site_id}
         r_patch = client.patch(
             f"/api/sites/{site_id}",
-            json={"verify_command": "npm run build", "auto_merge": True},
+            json={
+                "verify_command": "npm run build",
+                "auto_merge": True,
+                "github_repo": "raja2115/E_COMMURSE-MY-SHOP",
+                "auto_push": True,
+            },
         )
         assert r_patch.status_code == 200
         assert r_patch.json()["site"]["verify_command"] == "npm run build"
         assert r_patch.json()["site"]["auto_merge"] is True
+        assert r_patch.json()["site"]["github_repo"] == "raja2115/E_COMMURSE-MY-SHOP"
+        assert r_patch.json()["site"]["auto_push"] is True
 
         # Disconnect pauses monitoring & persists enabled=False
         r_disc = client.post(f"/api/sites/{site_id}/disconnect")
@@ -774,6 +781,120 @@ def test_ignis_admin_login_and_url_onboarding(
         assert r_js.status_code == 200
         assert "window.onerror" in r_js.text
         assert "trackPageVisit" in r_js.text
+
+
+def test_agent_cloud_github_clone_and_auto_push(tmp_path: Path) -> None:
+    seed_repo = tmp_path / "seed"
+    seed_repo.mkdir()
+    _init_git_repo(seed_repo)
+
+    bare_remote = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "clone", "--bare", str(seed_repo), str(bare_remote)],
+        check=True,
+        capture_output=True,
+    )
+
+    site = SiteConfig(
+        site_id="kalaivanin_netlify_app",
+        site_name="Kalaivani Store",
+        repo_path=str(tmp_path / "nonexistent_local_path"),
+        github_repo=str(bare_remote),
+        main_branch="main",
+        live_url="https://kalaivanin.netlify.app/",
+        verify_command="python test_app.py",
+        allowed_extensions=[".py"],
+        auto_merge=True,
+        auto_push=True,
+    )
+
+    mock_llm = MagicMock()
+    mock_llm.generate_patch.return_value = (
+        {
+            "root_cause": "Division by zero",
+            "fix_summary": "Return 0 when divisor is 0",
+            "edits": [
+                {
+                    "file_path": "app.py",
+                    "new_content": "def divide(a, b):\n    return 0 if b == 0 else a / b\n",
+                }
+            ],
+        },
+        "anthropic/claude-sonnet-4",
+    )
+
+    agent = BugFixAgent(settings=_make_settings(), openrouter_client=mock_llm)
+    bug = BugReport(
+        site_id="kalaivanin_netlify_app",
+        error_type="frontend_js",
+        error_message="ZeroDivisionError",
+        stack_trace='File "app.py", line 2, in divide',
+    )
+
+    result = agent.process_bug(site, bug)
+    assert result.status == "FIXED_AND_VERIFIED"
+    assert result.merged_to_main is True
+    assert result.pushed_to_github is True
+    assert result.commit_sha
+
+    # Verify the bare remote received the verified commit on main
+    log_proc = subprocess.run(
+        ["git", "--git-dir", str(bare_remote), "log", "-1", "--oneline", "main"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "auto-fix(kalaivanin_netlify_app):" in log_proc.stdout
+
+
+def test_empty_verify_command_and_secret_redaction(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    site = SiteConfig(
+        site_id="static_site",
+        site_name="Static Store",
+        repo_path=str(tmp_path),
+        main_branch="main",
+        live_url="https://example.com",
+        verify_command="",
+        allowed_extensions=[".py", ".html"],
+    )
+    mock_llm = MagicMock()
+    mock_llm.generate_patch.return_value = (
+        {
+            "root_cause": "Zero division",
+            "fix_summary": "Guard zero",
+            "edits": [
+                {
+                    "file_path": "app.py",
+                    "new_content": "def divide(a, b):\n    return 0 if b == 0 else a / b\n",
+                }
+            ],
+        },
+        "anthropic/claude-sonnet-4",
+    )
+    settings = _make_settings(
+        github_token="ghp_SECRET_TOKEN_12345",
+        openrouter_api_key="sk-or-SECRET-KEY-999",
+    )
+    agent = BugFixAgent(settings=settings, openrouter_client=mock_llm)
+    redacted = agent._redact_secrets(
+        "https://x-access-token:ghp_SECRET_TOKEN_12345@github.com/a/b.git sk-or-SECRET-KEY-999"
+    )
+    assert "ghp_SECRET_TOKEN_12345" not in redacted
+    assert "sk-or-SECRET-KEY-999" not in redacted
+
+    res = agent.process_bug(
+        site,
+        BugReport(
+            site_id="static_site",
+            error_type="unhandledrejection",
+            error_message="Unhandled promise",
+        ),
+    )
+    assert res.status == "FIXED_AND_VERIFIED"
+    assert "syntax smoke checks passed" in res.verify_output
+
+
 
 
 

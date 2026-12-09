@@ -47,7 +47,7 @@ class WebhookErrorPayload(BaseModel):
     """Schema for incoming real-time error webhooks on POST /webhook/error."""
 
     site_id: str = Field(..., min_length=1)
-    error_type: Literal["frontend_js", "backend_exception", "api_500"]
+    error_type: str = "frontend_js"
     error_message: str = Field(..., min_length=1)
     stack_trace: str = ""
     url: str = ""
@@ -504,6 +504,8 @@ class RepairCoordinator:
                     "git_diff": result.git_diff[:12000],
                     "verify_command": result.verify_command,
                     "verify_output": result.verify_output[:8000],
+                    "pushed_to_github": result.pushed_to_github,
+                    "push_output": result.push_output[:2000],
                     "restart_output": result.restart_output[:2000],
                     "notes": result.notes,
                     "timestamp": result.timestamp,

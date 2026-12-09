@@ -41,6 +41,8 @@ class AddSiteUrlPayload(BaseModel):
     verify_command: str = ""
     restart_command: str | None = None
     auto_merge: bool = False
+    github_repo: str = ""
+    auto_push: bool = False
 
 
 class UpdateSitePayload(BaseModel):
@@ -53,6 +55,8 @@ class UpdateSitePayload(BaseModel):
     verify_command: str | None = None
     restart_command: str | None = None
     auto_merge: bool | None = None
+    github_repo: str | None = None
+    auto_push: bool | None = None
 
 
 def sign_session_token(username: str, secret: str, ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
@@ -778,6 +782,10 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
         <input id="edit-repo-path" type="text" placeholder="D:\\projects\\my-site" />
       </div>
       <div>
+        <label for="edit-github-repo">GitHub Repo (for Cloud / Auto-Push, e.g. user/repo)</label>
+        <input id="edit-github-repo" type="text" placeholder="raja2115/E_COMMURSE-MY-SHOP" />
+      </div>
+      <div>
         <label for="edit-main-branch">Main Branch</label>
         <input id="edit-main-branch" type="text" placeholder="main" />
       </div>
@@ -796,6 +804,10 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
       <div style="display:flex;align-items:center;gap:8px;">
         <input id="edit-auto-merge" type="checkbox" style="width:auto;" />
         <label for="edit-auto-merge" style="margin:0;">Fast-forward merge verified fixes to main branch</label>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <input id="edit-auto-push" type="checkbox" style="width:auto;" />
+        <label for="edit-auto-push" style="margin:0;">Auto-push verified fixes to GitHub (origin)</label>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:6px;">
         <button class="btn-sm" type="button" onclick="document.getElementById('edit-site-dialog').close()">Cancel</button>
@@ -1079,11 +1091,12 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
       }} else {{
         tbody.innerHTML = data.recent_results.slice().reverse().map((job) => {{
           const stClass = job.status === "FIXED_AND_VERIFIED" ? "badge-ok" : "badge-err";
+          const pushBadge = job.pushed_to_github ? ' <span class="badge badge-ok">PUSHED</span>' : '';
           const detailText = job.fix_summary || job.notes || job.error_message || "";
           return (
             '<tr>' +
               '<td><strong>' + escapeHtml(job.site_name) + '</strong><br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.site_id) + ' · ' + escapeHtml(job.source) + '</span></td>' +
-              '<td><span class="badge ' + stClass + '">' + escapeHtml(job.status) + '</span><br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.attempts_used) + ' attempt(s)</span></td>' +
+              '<td><span class="badge ' + stClass + '">' + escapeHtml(job.status) + '</span>' + pushBadge + '<br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.attempts_used) + ' attempt(s)</span></td>' +
               '<td><code>' + escapeHtml(job.branch_name || "-") + '</code><br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.commit_sha || "") + '</span></td>' +
               '<td><strong>' + escapeHtml(job.total_tokens || 0) + ' tok</strong><br><span style="color:var(--muted);font-size:11px;">' + escapeHtml(job.model_used || "no LLM call") + '</span></td>' +
               '<td style="max-width:300px;font-size:12px;color:#cbd5e1;">' + escapeHtml(detailText) + '<div style="margin-top:6px;"><button class="btn-sm" type="button" onclick="openJobReport(\\'' + escapeHtml(job.job_id) + '\\')">View Report</button></div></td>' +
@@ -1101,11 +1114,13 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
       document.getElementById("edit-site-id").value = site.site_id;
       document.getElementById("edit-site-name").value = site.site_name || "";
       document.getElementById("edit-repo-path").value = site.repo_path || "";
+      document.getElementById("edit-github-repo").value = site.github_repo || "";
       document.getElementById("edit-main-branch").value = site.main_branch || "main";
       document.getElementById("edit-verify-cmd").value = site.verify_command || "";
       document.getElementById("edit-log-path").value = site.log_file_path || "";
       document.getElementById("edit-restart-cmd").value = site.restart_command || "";
       document.getElementById("edit-auto-merge").checked = Boolean(site.auto_merge);
+      document.getElementById("edit-auto-push").checked = Boolean(site.auto_push);
       document.getElementById("edit-site-dialog").showModal();
     }}
 
@@ -1121,6 +1136,8 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
         '<div><strong>Notes:</strong> ' + escapeHtml(job.notes || "None") + '</div>' +
         '<div><strong>Tokens:</strong> ' + escapeHtml(job.total_tokens || 0) + ' (' + escapeHtml(job.prompt_tokens || 0) + ' prompt / ' + escapeHtml(job.completion_tokens || 0) + ' completion)</div>' +
         '<div><strong>Modified Files:</strong> <code>' + escapeHtml((job.modified_files || []).join(", ") || "None") + '</code></div>' +
+        '<div><strong>Pushed to GitHub:</strong> ' + (job.pushed_to_github ? 'Yes' : 'No') + '</div>' +
+        (job.push_output ? ('<h4>GitHub Push Output</h4><pre class="snippet">' + escapeHtml(job.push_output) + '</pre>') : '') +
         (job.git_diff ? ('<h4>Unified Git Diff</h4><pre class="snippet">' + escapeHtml(job.git_diff) + '</pre>') : '') +
         (job.verify_output ? ('<h4>Verification Output (<code>' + escapeHtml(job.verify_command || "") + '</code>)</h4><pre class="snippet">' + escapeHtml(job.verify_output) + '</pre>') : '');
       document.getElementById('job-report-dialog').showModal();
@@ -1132,11 +1149,13 @@ def render_dashboard_page(username: str, settings: Settings) -> str:
       const payload = {{
         site_name: document.getElementById("edit-site-name").value.trim(),
         repo_path: document.getElementById("edit-repo-path").value.trim(),
+        github_repo: document.getElementById("edit-github-repo").value.trim(),
         main_branch: document.getElementById("edit-main-branch").value.trim() || "main",
         verify_command: document.getElementById("edit-verify-cmd").value.trim(),
         log_file_path: document.getElementById("edit-log-path").value.trim() || null,
         restart_command: document.getElementById("edit-restart-cmd").value.trim() || null,
-        auto_merge: document.getElementById("edit-auto-merge").checked
+        auto_merge: document.getElementById("edit-auto-merge").checked,
+        auto_push: document.getElementById("edit-auto-push").checked
       }};
       const resp = await fetch("/api/sites/" + encodeURIComponent(siteId), {{
         method: "PATCH",
@@ -1321,6 +1340,8 @@ def create_ignis_router(
                     "verify_command": site.verify_command,
                     "restart_command": site.restart_command,
                     "auto_merge": site.auto_merge,
+                    "github_repo": site.github_repo,
+                    "auto_push": site.auto_push,
                     "enabled": site.enabled,
                     "running_branch": branch_info["branch"],
                     "running_commit": branch_info["commit"],
